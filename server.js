@@ -531,3 +531,287 @@ app.get("/{*splat}",(req,res)=>{
 });
 
 app.listen(PORT,()=>console.log(`RadCare V6 running at http://localhost:${PORT}`));
+
+async function initiateMpesa(phone, amount, accountReference) {
+  const c = paymentConfig().mpesa;
+  if (!c.shortcode || !c.passkey || !c.callbackUrl) throw Error("M-PESA merchant configuration is incomplete");
+  const token = await mpesaAccessToken();
+  const ts = mpesaTimestamp();
+  const password = Buffer.from(c.shortcode + c.passkey + ts).toString("base64");
+  const payload = {
+    BusinessShortCode: c.shortcode,
+    Password: password,
+    Timestamp: ts,
+    TransactionType: "CustomerPayBillOnline",
+    Amount: Math.max(1, Math.round(amount)),
+    PartyA: phone,
+    PartyB: c.shortcode,
+    PhoneNumber: phone,
+    CallBackURL: c.callbackUrl,
+    AccountReference: accountReference,
+    TransactionDesc: "RadCare consultation"
+  };
+  const r = await fetch(paymentBaseUrl() + "/mpesa/stkpush/v1/processrequest", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  const d = await r.json();
+  if (!r.ok || d.ResponseCode !== "0") throw Error(d.errorMessage || d.ResponseDescription || "M-PESA request failed");
+  return d;
+}
+
+// --- SECURITY & UPLOAD MIDDLEWARE ---
+function requireAuth(req, res, next) {
+  const token = req.cookies?.token || req.headers.authorization?.replace("Bearer ", "");
+  if (!token) return res.status(401).json({ error: "Authentication required" });
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const user = db.prepare("SELECT * FROM users WHERE id = ?").get(decoded.sub);
+    if (!user || user.status !== "approved") {
+      return res.status(403).json({ error: "Account not active or pending admin approval" });
+    }
+    req.user = user;
+    next();
+  } catch {
+    res.status(401).json({ error: "Invalid or expired session" });
+  }
+}
+
+function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!roles.includes(req.user.role)) return res.status(403).json({ error: "Access denied" });
+    next();
+  };
+}
+
+const upload = multer({
+  dest: uploadDir,
+  limits: { fileSize: MAX_MB * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const allowed = ["image/jpeg", "image/png", "application/pdf", "application/dicom"];
+    if (allowed.includes(file.mimetype) || file.originalname.endsWith(".dcm")) cb(null, true);
+    else cb(new Error("Only JPEG, PNG, PDF, and DICOM files are allowed"));
+  }
+});
+
+// --- AUTHENTICATION & GOOGLE PLAY ACCOUNT DELETION ---
+app.post("/api/auth/register", (req, res) => {
+  const { name, email, password, country, role } = req.body;
+  if (!name || !email || !password || !country) return res.status(400).json({ error: "All fields required" });
+  const safeRole = ["patient", "radiographer", "student"].includes(role) ? role : "patient";
+  const status = safeRole === "patient" ? "approved" : "pending"; // Radiographers/students await admin approval
+
+  try {
+    const userId = id();
+    const hash = bcrypt.hashSync(password, 12);
+    db.prepare("INSERT INTO users VALUES (?,?,?,?,?,?,?,?)").run(
+      userId, name.trim(), email.toLowerCase().trim(), hash, country.trim(), safeRole, status, now()
+    );
+    log({ id: userId }, "user_registered", userId);
+    res.status(201).json({ message: status === "pending" ? "Registered. Awaiting admin approval." : "Registration successful.", status });
+  } catch (e) {
+    res.status(400).json({ error: "Email already registered" });
+  }
+});
+
+app.post("/api/auth/login", (req, res) => {
+  const { email, password } = req.body;
+  const user = db.prepare("SELECT * FROM users WHERE email = ?").get((email || "").toLowerCase().trim());
+  if (!user || !bcrypt.compareSync(password || "", user.password_hash)) {
+    return res.status(401).json({ error: "Invalid email or password" });
+  }
+  if (user.status !== "approved") {
+    return res.status(403).json({ error: `Account status is ${user.status}. Contact admin.` });
+  }
+  const token = tokenFor(user);
+  res.cookie("token", token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    maxAge: 8 * 3600 * 1000
+  });
+  log(user, "user_login", user.id);
+  res.json({ token, user: publicUser(user) });
+});
+
+app.post("/api/auth/logout", (req, res) => {
+  res.clearCookie("token");
+  res.json({ ok: true });
+});
+
+app.get("/api/me", requireAuth, (req, res) => {
+  res.json({ user: publicUser(req.user) });
+});
+
+// REQUIRED BY GOOGLE PLAY: In-app account & medical data deletion
+app.delete("/api/me", requireAuth, (req, res) => {
+  const uid = req.user.id;
+  const userFiles = db.prepare("SELECT stored_name FROM files WHERE owner_id = ?").all(uid);
+  for (const f of userFiles) {
+    const fullPath = path.join(uploadDir, f.stored_name);
+    if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+  }
+  db.prepare("DELETE FROM files WHERE owner_id = ?").run(uid);
+  db.prepare("DELETE FROM messages WHERE sender_id = ?").run(uid);
+  db.prepare("DELETE FROM patient_profiles WHERE user_id = ?").run(uid);
+  db.prepare("DELETE FROM users WHERE id = ?").run(uid);
+  log(null, "user_deleted_self", uid);
+  res.clearCookie("token");
+  res.json({ deleted: true });
+});
+
+// --- MEDICAL IMAGING & FILE UPLOADS ---
+app.post("/api/files", requireAuth, upload.single("file"), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: "No file uploaded" });
+  const fileId = id();
+  db.prepare("INSERT INTO files VALUES (?,?,?,?,?,?,?)").run(
+    fileId, req.user.id, req.file.originalname, req.file.filename, req.file.mimetype, req.file.size, now()
+  );
+  log(req.user, "file_uploaded", fileId);
+  res.status(201).json({ id: fileId, name: req.file.originalname });
+});
+
+app.get("/api/files", requireAuth, (req, res) => {
+  const files = req.user.role === "patient"
+    ? db.prepare("SELECT id, original_name, mime_type, size, created_at FROM files WHERE owner_id = ? ORDER BY created_at DESC").all(req.user.id)
+    : db.prepare("SELECT f.id, f.original_name, f.mime_type, f.size, f.created_at, u.name AS owner_name FROM files f JOIN users u ON f.owner_id = u.id ORDER BY f.created_at DESC").all();
+  res.json({ files });
+});
+
+app.get("/api/files/:id/download", requireAuth, (req, res) => {
+  const file = db.prepare("SELECT * FROM files WHERE id = ?").get(req.params.id);
+  if (!file) return res.status(404).json({ error: "File not found" });
+  if (req.user.role === "patient" && file.owner_id !== req.user.id) {
+    return res.status(403).json({ error: "Unauthorized access to medical file" });
+  }
+  res.download(path.join(uploadDir, file.stored_name), file.original_name);
+});
+
+// --- SERVICES & APPOINTMENTS ---
+app.get("/api/services", requireAuth, (req, res) => {
+  const services = db.prepare("SELECT s.*, u.name AS radiographer_name FROM services s JOIN users u ON s.radiographer_id = u.id WHERE s.active = 1").all();
+  res.json({ services });
+});
+
+app.post("/api/services", requireAuth, requireRole("radiographer", "admin"), (req, res) => {
+  const { title, description, price_cents, currency, duration_minutes } = req.body;
+  const serviceId = id();
+  db.prepare("INSERT INTO services VALUES (?,?,?,?,?,?,?,?,?)").run(
+    serviceId, req.user.id, title, description || "", Number(price_cents), currency || "KES", Number(duration_minutes || 30), 1, now()
+  );
+  res.status(201).json({ id: serviceId });
+});
+
+app.post("/api/appointments", requireAuth, (req, res) => {
+  const { service_id, appointment_at } = req.body;
+  const service = db.prepare("SELECT * FROM services WHERE id = ?").get(service_id);
+  if (!service) return res.status(404).json({ error: "Service not found" });
+  const apptId = id();
+  db.prepare("INSERT INTO appointments (id, patient_id, radiographer_id, appointment_at, status, created_at, service_id, amount_cents, currency) VALUES (?,?,?,?,?,?,?,?,?)").run(
+    apptId, req.user.id, service.radiographer_id, appointment_at, "requested", now(), service.id, service.price_cents, service.currency
+  );
+  res.status(201).json({ id: apptId });
+});
+
+// --- LIVE CONSULTATION CHAT ---
+app.post("/api/conversations", requireAuth, (req, res) => {
+  const { patient_id, radiographer_id } = req.body;
+  const pid = req.user.role === "patient" ? req.user.id : patient_id;
+  const rid = req.user.role === "radiographer" ? req.user.id : radiographer_id;
+  let convo = db.prepare("SELECT * FROM conversations WHERE patient_id = ? AND radiographer_id = ?").get(pid, rid);
+  if (!convo) {
+    const cid = id();
+    db.prepare("INSERT INTO conversations VALUES (?,?,?,?)").run(cid, pid, rid, now());
+    convo = { id: cid, patient_id: pid, radiographer_id: rid };
+  }
+  res.json({ conversation: convo });
+});
+
+app.get("/api/conversations/:id/messages", requireAuth, (req, res) => {
+  const msgs = db.prepare("SELECT m.*, u.name AS sender_name FROM messages m JOIN users u ON m.sender_id = u.id WHERE m.conversation_id = ? ORDER BY m.created_at ASC").all(req.params.id);
+  res.json({ messages: msgs });
+});
+
+app.post("/api/conversations/:id/messages", requireAuth, (req, res) => {
+  const { body } = req.body;
+  if (!body?.trim()) return res.status(400).json({ error: "Message cannot be empty" });
+  const msgId = id();
+  db.prepare("INSERT INTO messages VALUES (?,?,?,?,?)").run(msgId, req.params.id, req.user.id, body.trim(), now());
+  res.status(201).json({ id: msgId });
+});
+
+// --- M-PESA PAYMENTS & CALLBACK ---
+app.post("/api/payments/mpesa", requireAuth, async (req, res) => {
+  try {
+    const { phone, appointment_id } = req.body;
+    const appt = db.prepare("SELECT * FROM appointments WHERE id = ?").get(appointment_id);
+    if (!appt) return res.status(404).json({ error: "Appointment not found" });
+
+    const payId = id();
+    const amount = (appt.amount_cents || 100) / 100;
+
+    if (paymentMode() === "demo") {
+      db.prepare("INSERT INTO payments VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(
+        payId, req.user.id, appt.id, "mpesa", appt.amount_cents, appt.currency || "KES", "paid", "DEMO-" + Date.now(), payId, now(), now()
+      );
+     db.prepare("UPDATE appointments SET status = 'confirmed' WHERE id = ?").run(appt.id);
+return res.json({ status: "paid", mode: "demo", payment_id: payId });
+}
+const stk = await initiateMpesa(phone, amount, "RadCare-" + appt.id.slice(0, 6));
+db.prepare("INSERT INTO payments VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(
+payId, req.user.id, appt.id, "mpesa", appt.amount_cents, appt.currency || "KES", "pending", null, stk.CheckoutRequestID, now(), now()
+);
+res.json({ status: "pending", checkout_request_id: stk.CheckoutRequestID, payment_id: payId });
+} catch (err) {
+res.status(400).json({ error: err.message });
+}
+});
+// Safaricom Daraja Callback Webhook
+app.post("/api/payments/mpesa/callback", (req, res) => {
+const callback = req.body?.Body?.stkCallback;
+if (callback?.CheckoutRequestID) {
+const status = callback.ResultCode === 0 ? "paid" : "failed";
+const receipt = callback.CallbackMetadata?.Item?.find(i => i.Name === "MpesaReceiptNumber")?.Value || null;
+db.prepare("UPDATE payments SET status = ?, provider_reference = ?, updated_at = ? WHERE checkout_reference = ?")
+.run(status, receipt, now(), callback.CheckoutRequestID);
+if (status === "paid") {
+const payment = db.prepare("SELECT appointment_id FROM payments WHERE checkout_reference = ?").get(callback.CheckoutRequestID);
+if (payment?.appointment_id) {
+db.prepare("UPDATE appointments SET status = 'confirmed' WHERE id = ?").run(payment.appointment_id);
+}
+}
+}
+res.json({ ResultCode: 0, ResultDesc: "Accepted" });
+});
+// --- ADMIN APPROVALS ---
+app.get("/api/admin/users", requireAuth, requireRole("admin"), (req, res) => {
+const users = db.prepare("SELECT id, name, email, country, role, status, created_at FROM users ORDER BY created_at DESC").all();
+res.json({ users });
+});
+app.patch("/api/admin/users/:id/status", requireAuth, requireRole("admin"), (req, res) => {
+const { status } = req.body;
+if (!["approved", "rejected", "suspended"].includes(status)) return res.status(400).json({ error: "Invalid status" });
+db.prepare("UPDATE users SET status = ? WHERE id = ?").run(status, req.params.id);
+log(req.user, user_status_${status}, req.params.id);
+res.json({ ok: true });
+});
+// --- HEALTH CHECK & SERVER START ---
+app.get("/health", (req, res) => res.json({ status: "ok", time: now() }));
+app.listen(PORT, () => {
+console.log(RadCare server running on port ${PORT});
+});
+### 2. Required Environment Variables Before Deploying
+When deploying this backend (e.g., on Render or Railway), configure these environment variables in your host dashboard instead of relying on hardcoded fallbacks:
+* `NODE_ENV=production`
+* `JWT_SECRET` (generate a long random string)
+* `ADMIN_EMAIL` & `ADMIN_PASSWORD` (strong production password)
+* `DATA_DIR=/var/data` (attach a persistent disk here so SQLite and medical uploads survive server restarts)
+* `PAYMENT_MODE=production` (once your Safaricom Daraja credentials are ready)
+* `MPESA_CONSUMER_KEY`, `MPESA_CONSUMER_SECRET`, `MPESA_SHORTCODE`, `MPESA_PASSKEY`, `MPESA_CALLBACK_URL` (`https://your-domain.com/api/payments/mpesa/callback`)
+
+<FollowUp>
+Now that the backend routes are complete, what should we tackle next?
+* **Frontend (`public/` folder):** Do you need the HTML/JS frontend code (login, image upload, chat, admin approval) wired up to these endpoints?
+* **Android Packaging (`.aab`):** Do you want step-by-step instructions to wrap your live URL into a signed Android App Bundle for Google Play?
+</FollowUp
